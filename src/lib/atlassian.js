@@ -18,6 +18,7 @@ import {
   originOf,
   stripHtml,
 } from './text.js';
+import { isMeetBriefComment } from './history.js';
 
 const JSON_HEADERS = { headers: { Accept: 'application/json' } };
 
@@ -82,7 +83,7 @@ async function requestProduct(product, path, auth) {
 
 function mapComment(comment, browseUrl) {
   const text = adfToText(comment?.body, 180);
-  if (!text) return null;
+  if (!text || isMeetBriefComment(text)) return null;
   const id = comment?.id;
   return {
     id: id || '',
@@ -105,10 +106,10 @@ function mapLink(link) {
   };
 }
 
-export function mapIssue(data) {
+export function mapIssue(data, siteBase) {
   const fields = data?.fields || {};
   const key = data?.key || '';
-  const url = browseUrlFromSelf(data?.self, key);
+  const url = browseUrlFromSelf(data?.self, key, siteBase);
   const comments = (fields.comment?.comments || [])
     .slice(-3)
     .map((comment) => mapComment(comment, url))
@@ -122,6 +123,7 @@ export function mapIssue(data) {
     key,
     summary: fields.summary || '',
     status: fields.status?.name || '',
+    statusCategory: fields.status?.statusCategory?.key || '',
     issueType: fields.issuetype?.name || '',
     priority: fields.priority?.name || '',
     assignee: fields.assignee?.displayName || '',
@@ -154,7 +156,7 @@ export function mapSearchResults(data) {
   });
 }
 
-export async function fetchIssueContext(issueKey, { auth = 'user' } = {}) {
+export async function fetchIssueContext(issueKey, { auth = 'user', siteBase } = {}) {
   const key = normalizeIssueKey(issueKey);
   if (!key) {
     return {
@@ -173,7 +175,7 @@ export async function fetchIssueContext(issueKey, { auth = 'user' } = {}) {
   if (!result.ok) return { ok: false, message: result.message };
 
   const data = await result.response.json();
-  const issue = mapIssue(data);
+  const issue = mapIssue(data, siteBase);
   if (!issue.key) {
     return { ok: false, message: `Jira returned a payload without a key for ${key}.` };
   }
@@ -196,4 +198,40 @@ export async function searchConfluencePages(query, spaceKey, { auth = 'user' } =
   const data = await result.response.json();
   const pages = mapSearchResults(data).filter((page) => page.title);
   return { ok: true, query: phrase, spaceKey: space || null, pages };
+}
+
+/**
+ * Write-back: add a comment to the work item as the signed-in user (scope write:jira-work).
+ * Only called when the user clicks "Post open questions". Returns the new comment link.
+ */
+export async function postIssueComment(issueKey, adfBody, { siteBase } = {}) {
+  const key = normalizeIssueKey(issueKey);
+  if (!key) return { ok: false, message: 'Issue key should look like PROJ-123. Nothing was posted.' };
+  if (!adfBody) return { ok: false, message: 'There are no open questions to post.' };
+
+  const response = await api.asUser().requestJira(route`/rest/api/3/issue/${key}/comment`, {
+    method: 'POST',
+    headers: { Accept: 'application/json', 'Content-Type': 'application/json' },
+    body: JSON.stringify({ body: adfBody }),
+  });
+  if (!response.ok) {
+    const body = await response.text();
+    return {
+      ok: false,
+      status: response.status,
+      message: failureMessage(
+        'jira',
+        response.status,
+        body,
+        'Jira did not accept the comment. Check that you can comment on this work item.'
+      ).replace('declined the read', 'declined the comment'),
+    };
+  }
+  const data = await response.json();
+  const browse = browseUrlFromSelf(data?.self, key, siteBase);
+  return {
+    ok: true,
+    commentId: String(data?.id || ''),
+    commentUrl: browse && data?.id ? `${browse}?focusedCommentId=${data.id}` : browse,
+  };
 }
